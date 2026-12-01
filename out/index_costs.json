@@ -49,5 +49,14 @@
     "output_tokens": 80164,
     "llm_seconds": 504.4,
     "cost_usd": 0.0379
+  },
+  "communities": {
+    "communities": 19,
+    "resolution": 1.5,
+    "calls": 19,
+    "input_tokens": 32820,
+    "output_tokens": 18681,
+    "llm_seconds": 123.5,
+    "cost_usd": 0.0091
   }
 }
