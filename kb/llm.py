@@ -117,7 +117,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -172,12 +172,21 @@ def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str,
     from openai import OpenAI
 
     client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    # Optional: LLM_REASONING_EFFORT=minimal|low|... for reasoning models (fewer thinking tokens = cheaper).
+    extra = {"reasoning_effort": os.environ["LLM_REASONING_EFFORT"]} if os.getenv("LLM_REASONING_EFFORT") else {}
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        # Reasoning models (OpenAI o/GPT-5, Gemini 2.5+/3.x) spend thinking tokens from this budget,
+        # so apply the same floor as _anthropic; the cache key still uses the caller's max_tokens.
+        model=model, max_completion_tokens=max(max_tokens, THINKING_FLOOR),
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}], **extra)
     u = resp.usage
-    return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
+    # Gemini's OpenAI-compatible endpoint leaves thinking tokens out of completion_tokens but
+    # counts them in total_tokens (and bills them as output), so take output = total - prompt.
+    out = u.completion_tokens or 0
+    if getattr(u, "total_tokens", None):
+        out = max(out, u.total_tokens - u.prompt_tokens)
+    return resp.choices[0].message.content or "", u.prompt_tokens, out
 
 
 def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
@@ -247,29 +256,32 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         return row["text"]
 
     fn = _PROVIDERS[provider]
-    t0 = time.time()
-    for attempt in range(4):
+    attempts = int(os.getenv("LLM_RETRIES", "8"))
+    for attempt in range(attempts):
+        t0 = time.time()
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            if attempt == attempts - 1 or provider == "stub":
                 raise
-            wait = 2 ** attempt * 3
+            # rate limits (429) on free tiers reset per minute or slower: wait longer than for a 5xx
+            limited = "RateLimit" in type(exc).__name__ or "429" in str(exc)
+            wait = min(60 * (attempt + 1), 300) if limited else min(2 ** attempt * 3, 60)
             print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
             time.sleep(wait)
-    sec = time.time() - t0
+    sec = time.time() - t0          # latency of the successful call only, not the retry waits
     u.seconds += sec
     u.calls += 1
     u.input_tokens += tin
     u.output_tokens += tout
     u.by_tier[tier][0] += tin
     u.by_tier[tier][1] += tout
-    if provider != "stub":
+    if provider != "stub" and text.strip():      # never freeze an empty (truncated) reply in the cache
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 
